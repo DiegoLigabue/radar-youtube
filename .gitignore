@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+site/data/latest.json.tmp
+.env
+site/data/canais.json.tmp
