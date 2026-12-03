@@ -1,14 +1,17 @@
 """Radar de Canais: um repositório, que cresce todo dia, de canais em inglês que
 começaram a postar há pouco e já estão viralizando.
 
+Foco: ideias de canais "dark" (sem rosto: narração, documentário, histórias),
+com vídeos longos, buscados por nicho.
+
 Uso:
     YOUTUBE_API_KEY=... python coletor/radar.py          # coleta real (descobre + atualiza)
     python coletor/radar.py --exemplo                     # recria o repositório com dados de exemplo
 
 Cada execução:
   1. DESCOBRE canais novos: busca os vídeos mais vistos dos últimos dias para o
-     público dos EUA (por categoria, palavras-chave fixas e um rodízio diário de
-     palavras-chave), e guarda os canais de poucos vídeos cujo primeiro vídeo
+     público dos EUA, por nicho (um rodízio diário de buscas em inglês), descarta
+     vlog, Shorts e viral de entretenimento, e guarda os canais de poucos vídeos cujo primeiro vídeo
      saiu há pouco e cujo conteúdo é em inglês.
   2. ATUALIZA os canais já guardados (inscritos, vídeos novos), começando pelos
      que estão há mais tempo sem atualizar.
@@ -42,6 +45,9 @@ CUSTO = {"search": 100, "videos": 1, "channels": 1, "playlistItems": 1}
 # "canal antigo, começou agora".
 DIAS_CANAL_ANTIGO = 180
 VIDEOS_POR_LISTA = 4
+# Sobe quando as regras de descoberta mudam de verdade; com "versao_minima_criterios"
+# no config, canais achados por regras antigas saem do repositório.
+VERSAO_CRITERIOS = 2
 DIAS_HISTORICO_INSCRITOS = 90
 
 
@@ -145,7 +151,7 @@ class Cliente:
         return self._buscar(recurso, params)
 
     def buscar_ids(self, *, busca: str, regiao: str, idioma: str, depois_de: datetime, paginas: int,
-                   categoria: str = "") -> List[str]:
+                   categoria: str = "", duracao: str = "") -> List[str]:
         ids: List[str] = []
         token = ""
         for _ in range(paginas):
@@ -162,6 +168,8 @@ class Cliente:
                 params["q"] = busca
             if categoria:
                 params["videoCategoryId"] = categoria
+            if duracao:
+                params["videoDuration"] = duracao  # "long" = mais de 20 min; "medium" = 4 a 20 min
             if token:
                 params["pageToken"] = token
             resposta = self._chamar("search", params)
@@ -303,7 +311,45 @@ def video_viralizando(video: dict, cfg: dict, agora: datetime) -> bool:
         return False
     recente = agora - ler_data(sn["publishedAt"]) <= timedelta(days=cfg["janela_videos_dias"])
     views = num(video.get("statistics", {}), "viewCount") or 0
-    return recente and views >= cfg["min_visualizacoes"] and idioma_aceito(video, cfg)
+    longo = duracao_segundos(video.get("contentDetails", {}).get("duration", "")) >= duracao_minima_s(cfg)
+    categoria_ok = sn.get("categoryId") not in cfg.get("categorias_excluidas", [])
+    return (recente and longo and categoria_ok and views >= cfg["min_visualizacoes"] and idioma_aceito(video, cfg)
+            and not titulo_excluido(sn.get("title", ""), cfg))
+
+
+def titulo_excluido(titulo: str, cfg: dict) -> bool:
+    """Título com cara de vlog, Short ou viral de entretenimento (fácil de reconhecer, difícil de replicar)."""
+    t = titulo.lower()
+    return any(re.search(r"(?<!\w)" + re.escape(p.lower()) + r"(?!\w)", t) for p in cfg.get("palavras_excluidas", []))
+
+
+def faixas_de_duracao(cfg: dict) -> List[str]:
+    """Faixas do filtro de duração da busca ("medium" = 4 a 20 min, "long" = mais de 20 min)."""
+    faixas = cfg.get("duracao_busca", "")
+    return [faixas] if isinstance(faixas, str) else list(faixas) or [""]
+
+
+def duracao_minima_s(cfg: dict) -> int:
+    return int(cfg.get("duracao_minima_minutos", 0) * 60)
+
+
+def perfil_de_duracao(videos: List[dict], cfg: dict) -> dict:
+    """Que parte dos vídeos do canal é longa, e a duração média."""
+    duracoes = [v["duracao_s"] for v in videos if v.get("duracao_s")]
+    if not duracoes:
+        return {}
+    longos = sum(d >= duracao_minima_s(cfg) for d in duracoes)
+    return {"pct_longos": round(longos / len(duracoes), 2), "duracao_media_s": round(sum(duracoes) / len(duracoes))}
+
+
+def formato_aceito(entrada: dict, cfg: dict) -> bool:
+    """Canal de vídeos longos: a maior parte dos vídeos passa da duração mínima."""
+    pct = entrada.get("pct_longos")
+    if pct is not None and pct < cfg.get("proporcao_minima_longos", 0):
+        return False
+    vistos = {v["id"]: v for v in entrada.get("primeiros_videos", []) + entrada.get("ultimos_videos", [])}
+    excluidos = sum(titulo_excluido(v.get("titulo", ""), cfg) for v in vistos.values())
+    return not vistos or excluidos / len(vistos) <= cfg.get("proporcao_maxima_excluidos", 1)
 
 
 def canal_candidato(canal: dict, cfg: dict) -> bool:
@@ -320,14 +366,20 @@ def e_raro(canal: dict, cfg: dict) -> bool:
     return media >= cfg["raro_media_minima"] and media >= cfg["raro_vezes_inscritos"] * max(inscritos, 1)
 
 
-def buscas_do_dia(cfg: dict, agora: datetime) -> List[Tuple[str, str]]:
-    """Fixas + categorias + uma fatia do rodízio, que muda a cada dia."""
-    rodizio = cfg.get("buscas_rotativas", [])
-    k = min(cfg.get("rotativas_por_dia", 0), len(rodizio))
+def rodizio_de_nichos(cfg: dict) -> List[Tuple[str, str]]:
+    """(busca, nicho) intercalando os nichos, para cada dia tocar em muitos nichos."""
+    listas = [[(b, nicho) for b in buscas] for nicho, buscas in cfg.get("nichos", {}).items()]
+    return [lista[i] for i in range(max(map(len, listas), default=0)) for lista in listas if i < len(lista)]
+
+
+def buscas_do_dia(cfg: dict, agora: datetime) -> List[Tuple[str, str, str]]:
+    """(busca, categoria, nicho): fixas + categorias + uma fatia do rodízio de nichos, que muda a cada dia."""
+    rodizio = rodizio_de_nichos(cfg) + [(b, "") for b in cfg.get("buscas_rotativas", [])]
+    k = min(cfg.get("buscas_por_dia", cfg.get("rotativas_por_dia", 0)), len(rodizio))
     inicio = (agora.toordinal() * k) % len(rodizio) if rodizio else 0
     fatia = [rodizio[(inicio + i) % len(rodizio)] for i in range(k)]
-    return ([(b, "") for b in cfg.get("buscas", [])] + [("", c) for c in cfg.get("categorias", {})]
-            + [(b, "") for b in fatia])
+    return ([(b, "", "") for b in cfg.get("buscas", [])] + [("", c, "") for c in cfg.get("categorias", {})]
+            + [(b, "", nicho) for b, nicho in fatia])
 
 
 # ---------------------------------------------------------------------------
@@ -362,18 +414,20 @@ def nova_entrada(canal: dict, lista: List[dict], gatilho: dict, cfg: dict, agora
         "primeiro_video_em": lista[0]["publicado_em"],
         "canal_antigo": (primeiro - criado).days >= DIAS_CANAL_ANTIGO,
         "descoberto_em": iso(agora),
-        "nicho": nicho_do_canal(canal, gatilho.get("snippet", {}).get("categoryId")),
+        "criterios": VERSAO_CRITERIOS,
+        "nicho": gatilho.get("_nicho") or nicho_do_canal(canal, gatilho.get("snippet", {}).get("categoryId")),
         "descoberto_por": {"id": gatilho["id"], "titulo": gatilho.get("snippet", {}).get("title", "")},
         "primeiros_videos": [dict(v) for v in lista[:VIDEOS_POR_LISTA]],
         "ultimos_videos": [dict(v) for v in reversed(lista[-VIDEOS_POR_LISTA:])],
+        **perfil_de_duracao(lista, cfg),
     }
     aplicar_estatisticas(entrada, canal, cfg, agora)
     return entrada
 
 
-def completar_videos(cliente: Cliente, entradas: List[dict]) -> None:
-    """Views, duração e miniatura dos vídeos mostrados (1 unidade a cada 50 vídeos)."""
-    alvos = [v for e in entradas for v in e["primeiros_videos"] + e["ultimos_videos"]]
+def detalhar(cliente: Cliente, listas: List[List[dict]]) -> None:
+    """Views, duração e miniatura de todos os vídeos das listas (1 unidade a cada 50 vídeos)."""
+    alvos = [v for lista in listas for v in lista]
     if not alvos or not cliente.pode_gastar(len(alvos) // 50 + 1):
         return
     dados = {v["id"]: v for v in cliente.videos(v["id"] for v in alvos)}
@@ -390,19 +444,25 @@ def descobrir(cliente: Cliente, cfg: dict, agora: datetime, conhecidos: set) -> 
     depois_de = agora - timedelta(days=cfg["janela_videos_dias"])
     reserva = cfg["reserva_para_atualizar"]
     paginas = cfg["paginas_por_busca"]
+    faixas = faixas_de_duracao(cfg)
     aviso = None
     videos: List[dict] = []
     for regiao in cfg["regioes"]:
-        if cfg.get("incluir_em_alta", True) and cliente.pode_gastar(4 + reserva):
+        if cfg.get("incluir_em_alta", False) and cliente.pode_gastar(4 + reserva):
             videos += cliente.em_alta(regiao)
-        for busca, categoria in buscas_do_dia(cfg, agora):
-            if not cliente.pode_gastar(paginas * (CUSTO["search"] + 1) + reserva):
+        for busca, categoria, nicho in buscas_do_dia(cfg, agora):
+            if not cliente.pode_gastar(len(faixas) * paginas * (CUSTO["search"] + 1) + reserva):
                 aviso = "O orçamento diário acabou antes de todas as buscas; o restante fica para amanhã."
                 break
-            ids = cliente.buscar_ids(busca=busca, regiao=regiao, idioma=cfg["idioma"], depois_de=depois_de,
-                                     paginas=paginas, categoria=categoria)
+            ids: List[str] = []
+            for duracao in faixas:
+                ids += cliente.buscar_ids(busca=busca, regiao=regiao, idioma=cfg["idioma"], depois_de=depois_de,
+                                          paginas=paginas, categoria=categoria, duracao=duracao)
             ja_vistos = {v["id"] for v in videos}
-            videos += cliente.videos(i for i in ids if i not in ja_vistos)
+            achados = cliente.videos(i for i in ids if i not in ja_vistos)
+            for v in achados:
+                v["_nicho"] = nicho
+            videos += achados
 
     # O vídeo mais visto de cada canal desconhecido é o "gatilho" da descoberta.
     gatilhos: Dict[str, dict] = {}
@@ -418,19 +478,20 @@ def descobrir(cliente: Cliente, cfg: dict, agora: datetime, conhecidos: set) -> 
 
     canais = cliente.canais(gatilhos)
     limite = timedelta(days=cfg["primeiro_video_max_dias"])
-    novos = []
+    pares = []
     for canal in canais:
         if not canal_candidato(canal, cfg):
             continue
-        if not cliente.pode_gastar(2):
+        if not cliente.pode_gastar(3):
             aviso = "O orçamento diário acabou no meio da descoberta; o restante fica para amanhã."
             break
         lista, mais = cliente.uploads(canal["id"])
         if mais or not lista or agora - ler_data(lista[0]["publicado_em"]) > limite:
             continue
-        novos.append(nova_entrada(canal, lista, gatilhos[canal["id"]], cfg, agora))
-    completar_videos(cliente, novos)
-    return novos, len(videos), aviso
+        pares.append((canal, lista))
+    detalhar(cliente, [lista for _, lista in pares])
+    novos = [nova_entrada(canal, lista, gatilhos[canal["id"]], cfg, agora) for canal, lista in pares]
+    return [e for e in novos if formato_aceito(e, cfg)], len(videos), aviso
 
 
 def atualizar(cliente: Cliente, repositorio: Dict[str, dict], cfg: dict, agora: datetime, pular: set) -> int:
@@ -447,6 +508,7 @@ def atualizar(cliente: Cliente, repositorio: Dict[str, dict], cfg: dict, agora: 
         return 0
     dados = {c["id"]: c for c in cliente.canais(e["id"] for e in escolhidos)}
     atualizados = []
+    listas = []
     for e in escolhidos:
         canal = dados.get(e["id"])
         if not canal:
@@ -457,11 +519,31 @@ def atualizar(cliente: Cliente, repositorio: Dict[str, dict], cfg: dict, agora: 
         if not cliente.pode_gastar(2):
             break
         lista, _ = cliente.uploads(e["id"])
+        listas.append((e, lista))
+        atualizados.append(e)
+    detalhar(cliente, [lista for _, lista in listas])
+    for e, lista in listas:
         if lista:
             e["ultimos_videos"] = [dict(v) for v in reversed(lista[-VIDEOS_POR_LISTA:])]
-        atualizados.append(e)
-    completar_videos(cliente, atualizados)
+            e.update(perfil_de_duracao(lista, cfg))
     return len(atualizados)
+
+
+def remover_fora_do_formato(repositorio: Dict[str, dict], cfg: dict) -> int:
+    """Tira do repositório os canais que postam principalmente vídeos curtos.
+
+    Canais guardados antes dessa regra são avaliados pelos vídeos já mostrados.
+    """
+    fora = []
+    for cid, e in repositorio.items():
+        if "pct_longos" not in e:
+            vistos = {v["id"]: v for v in e.get("primeiros_videos", []) + e.get("ultimos_videos", [])}
+            e.update(perfil_de_duracao(list(vistos.values()), cfg))
+        if not formato_aceito(e, cfg) or e.get("criterios", 1) < cfg.get("versao_minima_criterios", 1):
+            fora.append(cid)
+    for cid in fora:
+        del repositorio[cid]
+    return len(fora)
 
 
 def ler_repositorio(caminho: Path) -> dict:
@@ -499,9 +581,10 @@ def executar(cliente: Cliente, repo: dict, cfg: dict, agora: datetime) -> dict:
         aviso = "A cota da API acabou no meio da coleta; o que já foi coletado está salvo."
         for e in novos:
             repo["canais"][e["id"]] = e
+    removidos = remover_fora_do_formato(repo["canais"], cfg)
     repo["atualizado_em"] = iso(agora)
     repo["exemplo"] = False
-    repo["ultima_coleta"] = {"em": iso(agora), "novos": len(novos), "atualizados": atualizados,
+    repo["ultima_coleta"] = {"em": iso(agora), "novos": len(novos), "atualizados": atualizados, "removidos": removidos,
                              "videos_analisados": analisados, "cota_usada": cliente.cota_usada, "aviso": aviso}
     return repo
 
@@ -512,13 +595,14 @@ def executar(cliente: Cliente, repo: dict, cfg: dict, agora: datetime) -> dict:
 
 def repositorio_de_exemplo(cfg: dict, agora: datetime, semente: int = 7) -> dict:
     rnd = random.Random(semente)
-    titulos = ["I tried living on $1 for 7 days", "This AI tool replaced my whole team", "Building a tiny house in 30 days",
-               "Why nobody talks about this budgeting trick", "Rating every fast food fry in America",
-               "I asked 100 strangers the same question", "The cheapest gaming setup that actually works",
-               "My dog reacts to a robot dog", "Learn Excel in 10 minutes", "Day 1 of quitting my job to make games",
-               "Testing viral kitchen gadgets", "What $500 gets you in NYC", "The forgotten history of the Roman roads",
-               "Scientists found something strange in the Bible", "Every ancient prophecy explained"]
-    nichos = ["Religioso", "Games", "Tecnologia", "Comida", "História", "Negócios", "Pets", "Viagens", "Fitness"]
+    titulos = ["The Dark History of the Roman Empire", "What Happened to the Lost Colony of Roanoke?",
+               "The Book of Enoch: The Forbidden Story", "Why the Ocean Floor Still Terrifies Scientists",
+               "The Rise and Fall of the Richest Man Who Ever Lived", "History for Sleep: Life in Medieval London",
+               "The Plane That Vanished Over the Pacific", "Stoicism: How to Stay Calm in Chaos",
+               "The Strangest Cult in American History", "Inside the Largest Megaproject Ever Abandoned",
+               "Greek Gods Nobody Talks About", "The Spy Who Fooled Two Empires", "3 Hours of Unsolved Mysteries",
+               "How Pirates Really Lived", "The Untold Story of the Titanic's Sister Ship"]
+    nichos = list(cfg.get("nichos", {})) or ["História", "Mistério", "Bíblia e religião"]
     nomes = ["Prime", "Daily", "Labs", "Explained", "Studio", "Kitchen", "Garage", "Plays", "Tested", "Vault"]
     repo = {"canais": {}}
     for i in range(18):
@@ -530,7 +614,7 @@ def repositorio_de_exemplo(cfg: dict, agora: datetime, semente: int = 7) -> dict
         datas = sorted(agora - timedelta(days=dias * rnd.random()) for _ in range(qtd - 1)) + [agora - timedelta(days=dias)]
         datas.sort()
         lista = [{"id": f"ex{i:02d}{j:02d}", "titulo": rnd.choice(titulos), "publicado_em": iso(d),
-                  "views": int(inscritos * 10 ** rnd.uniform(-0.5, 1.6)), "duracao_s": rnd.choice([45, 58, 612, 1104]),
+                  "views": int(inscritos * 10 ** rnd.uniform(-0.5, 1.6)), "duracao_s": rnd.choice([935, 1012, 1388, 1745, 2410, 3540]),
                   "thumb": ""} for j, d in enumerate(datas)]
         views_totais = sum(v["views"] for v in lista)
         cid = f"UCexemplo{i:02d}xxxxxxxxxxxxx"
@@ -549,7 +633,9 @@ def repositorio_de_exemplo(cfg: dict, agora: datetime, semente: int = 7) -> dict
 
 
 def estimar_cota(cfg: dict) -> int:
-    buscas = len(cfg.get("buscas", [])) + len(cfg.get("categorias", {})) + cfg.get("rotativas_por_dia", 0)
+    buscas = (len(cfg.get("buscas", [])) + len(cfg.get("categorias", {}))
+              + cfg.get("buscas_por_dia", cfg.get("rotativas_por_dia", 0))) \
+        * len(faixas_de_duracao(cfg))
     por_regiao = buscas * cfg["paginas_por_busca"] * (CUSTO["search"] + 1) + 4
     return min(len(cfg["regioes"]) * por_regiao + cfg["reserva_para_atualizar"], cfg["orcamento_diario"])
 

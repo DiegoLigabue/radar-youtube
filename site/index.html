@@ -102,7 +102,7 @@
   <header>
     <div>
       <h1><span class="dot" aria-hidden="true"></span>Radar de Canais</h1>
-      <p class="sub">Canais em inglês que começaram a postar há pouco e já estão viralizando.</p>
+      <p class="sub">Ideias de canais dark em inglês: vídeos longos, nichos específicos, começaram há pouco e já estão viralizando.</p>
     </div>
     <div class="status">
       <span id="status">Carregando…</span>
@@ -118,6 +118,7 @@
     <select id="ordem" aria-label="Ordenar">
       <option value="descoberto">Descobertos mais recentemente</option>
       <option value="media">Maior média por vídeo</option>
+      <option value="explorado">Nichos menos explorados</option>
       <option value="inscritos">Mais inscritos</option>
       <option value="crescimento">Mais inscritos ganhos em 7 dias</option>
       <option value="vida">Começou a postar mais recente</option>
@@ -133,8 +134,12 @@
   <details class="help">
     <summary>Como funciona</summary>
     <dl>
+      <dt>Como ele procura</dt>
+      <dd>Por nicho de canal dark (história, mistério, true crime, Bíblia, mitologia, espaço, estoicismo, desastres, biografias, histórias narradas, para dormir e outros), com buscas em inglês que mudam a cada dia. Ficam de fora vlogs, reações, desafios, podcasts, jogos, esportes, música e comédia. O filtro é pelo título e pela categoria: a API não mostra se aparece rosto no vídeo, então um ou outro pode escapar.</dd>
       <dt>Quem entra no radar</dt>
       <dd>Canais com conteúdo em inglês (título em inglês, e áudio em inglês quando o vídeo declara) que têm poucos vídeos, cujo primeiro vídeo saiu há pouco, e que têm um vídeo dos últimos dias viralizando para o público dos EUA. O país do canal não importa.</dd>
+      <dt>Só vídeos longos</dt>
+      <dd>O radar só procura vídeos de 15 minutos ou mais (sem limite de cima), e só guarda canais em que a maior parte dos vídeos (80%) tem 15 minutos ou mais. Canais de Shorts ficam de fora.</dd>
       <dt>Dias de vida</dt>
       <dd>Contados a partir do <b>primeiro vídeo público</b>, não da criação do canal. Canais criados muito antes do primeiro vídeo têm a nota “canal antigo, começou agora”.</dd>
       <dt>Raro</dt>
@@ -200,7 +205,8 @@
     });
     const chave = { descoberto: (c) => Date.parse(c.descoberto_em), media: (c) => c.views_medias ?? -1,
       inscritos: (c) => c.inscritos ?? -1, crescimento: (c) => crescimento7d(c) ?? -Infinity,
-      vida: (c) => Date.parse(c.primeiro_video_em) }[$("ordem").value];
+      vida: (c) => Date.parse(c.primeiro_video_em),
+      explorado: (c) => -(state.nichos[c.nicho] || 0) + (c.views_medias || 0) / 1e12 }[$("ordem").value];
     return lista.sort((a, b) => chave(b) - chave(a));
   }
 
@@ -220,6 +226,7 @@
     const parecidos = (state.nichos[c.nicho] || 1) - 1;
     const novo = diasDesde(c.descoberto_em) === 0;
     const extras = [];
+    if (c.duracao_media_s) extras.push(`vídeos de ${Math.round(c.duracao_media_s / 60)} min em média`);
     if (c.canal_antigo) extras.push(`canal antigo (criado em ${new Date(c.criado_em).toLocaleDateString("pt-BR")}), começou agora`);
     extras.push(`descoberto ${ha(c.descoberto_em)}`);
     const g = crescimento7d(c); if (g) extras.push(`${g > 0 ? "+" : ""}${n(g)} inscritos em 7 dias`);

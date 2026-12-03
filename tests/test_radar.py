@@ -15,7 +15,8 @@ CFG = {"regioes": ["US"], "idioma": "en", "exigir_titulo_em_ingles": True, "pais
        "raro_vezes_inscritos": 5, "buscas": [""], "categorias": {"20": "Gaming"},
        "buscas_rotativas": ["bible", "AI", "cars", "dogs"], "rotativas_por_dia": 2, "paginas_por_busca": 1,
        "incluir_em_alta": True, "orcamento_diario": 9500, "reserva_para_atualizar": 10,
-       "max_atualizacoes_por_dia": 100}
+       "max_atualizacoes_por_dia": 100, "duracao_busca": ["medium", "long"], "duracao_minima_minutos": 15,
+       "proporcao_minima_longos": 0.8}
 
 
 def iso(dt):
@@ -26,11 +27,11 @@ def dias_atras(d):
     return iso(AGORA - timedelta(days=d))
 
 
-def video(vid, canal, horas, views, titulo="How I made my first game", idioma=None, categoria="20"):
+def video(vid, canal, horas, views, titulo="How I made my first game", idioma=None, categoria="20", duracao="PT25M"):
     sn = {"title": titulo, "channelId": canal, "publishedAt": iso(AGORA - timedelta(hours=horas)), "categoryId": categoria}
     if idioma:
         sn["defaultAudioLanguage"] = idioma
-    return {"id": vid, "snippet": sn, "statistics": {"viewCount": str(views)}, "contentDetails": {"duration": "PT10M"}}
+    return {"id": vid, "snippet": sn, "statistics": {"viewCount": str(views)}, "contentDetails": {"duration": duracao}}
 
 
 def canal(cid, criado_dias, inscritos, qtd=5, views=100000, topicos=(), oculto=False):
@@ -51,7 +52,8 @@ def playlist(*dias, mais=False):
 class ApiFalsa:
     """Simula a API: vídeos, canais e playlists configuráveis; registra as chamadas."""
 
-    def __init__(self, videos=(), em_alta=(), canais=(), playlists=None, busca_ids=("v1",)):
+    def __init__(self, videos=(), em_alta=(), canais=(), playlists=None, busca_ids=("v1",), duracao="PT24M"):
+        self.duracao = duracao
         self.videos = {v["id"]: v for v in videos}
         self.em_alta = list(em_alta)
         self.canais = {c["id"]: c for c in canais}
@@ -68,7 +70,7 @@ class ApiFalsa:
         if recurso == "videos":
             ids = params["id"].split(",")
             return {"items": [self.videos.get(i) or {"id": i, "statistics": {"viewCount": "777"},
-                                                     "contentDetails": {"duration": "PT1M"}} for i in ids]}
+                                                     "contentDetails": {"duration": self.duracao}} for i in ids]}
         if recurso == "channels":
             return {"items": [self.canais[i] for i in params["id"].split(",") if i in self.canais]}
         if recurso == "playlistItems":
@@ -116,9 +118,28 @@ class Basicos(unittest.TestCase):
     def test_rodizio_muda_a_cada_dia(self):
         hoje = radar.buscas_do_dia(CFG, AGORA)
         amanha = radar.buscas_do_dia(CFG, AGORA + timedelta(days=1))
-        self.assertEqual(hoje[:2], [("", ""), ("", "20")])
+        self.assertEqual(hoje[:2], [("", "", ""), ("", "20", "")])
         self.assertEqual(len(hoje), 4)
         self.assertNotEqual(hoje[2:], amanha[2:])
+
+    def test_rodizio_de_nichos_intercala(self):
+        cfg = dict(CFG, buscas=[], categorias={}, buscas_rotativas=[], buscas_por_dia=3,
+                   nichos={"Mistério": ["unsolved mysteries", "strange disappearances"], "Bíblia": ["book of enoch"],
+                           "Guerra": ["ww2 documentary"]})
+        self.assertEqual(radar.rodizio_de_nichos(cfg), [("unsolved mysteries", "Mistério"), ("book of enoch", "Bíblia"),
+                                                        ("ww2 documentary", "Guerra"), ("strange disappearances", "Mistério")])
+        dias = [radar.buscas_do_dia(cfg, AGORA + timedelta(days=d)) for d in range(4)]
+        self.assertTrue(all(len(d) == 3 for d in dias))
+        self.assertEqual({b for d in dias for b, _, _ in d}, {"unsolved mysteries", "strange disappearances",
+                                                               "book of enoch", "ww2 documentary"})
+
+    def test_titulos_de_vlog_e_viral_sao_excluidos(self):
+        cfg = dict(CFG, palavras_excluidas=["vlog", "i tried", "#shorts", "reaction", "my wife"])
+        self.assertTrue(radar.titulo_excluido("I Tried Living Like a Medieval Peasant", cfg))
+        self.assertTrue(radar.titulo_excluido("Paris VLOG day 3", cfg))
+        self.assertTrue(radar.titulo_excluido("Reaction to the new trailer #shorts", cfg))
+        self.assertFalse(radar.titulo_excluido("The Dark History of the Roman Empire", cfg))
+        self.assertFalse(radar.titulo_excluido("Mysterious Reactions in Ancient Alchemy", cfg))  # palavra inteira
 
 
 class Descoberta(unittest.TestCase):
@@ -166,6 +187,67 @@ class Descoberta(unittest.TestCase):
         self.assertIsNotNone(aviso)
         self.assertLessEqual(cliente.cota_usada, 250)
         self.assertLess(api.contar("search"), 4)
+
+    def test_busca_pede_so_videos_longos(self):
+        api = self.cenario()
+        radar.descobrir(radar.Cliente(api), CFG, AGORA, conhecidos=set())
+        buscas = [p for r, p in api.chamadas if r == "search"]
+        self.assertEqual({p["videoDuration"] for p in buscas}, {"medium", "long"})
+
+    def test_video_de_15_minutos_entra_e_de_14_nao(self):
+        cfg = CFG
+        self.assertTrue(radar.video_viralizando(video("a", "UCx", 5, 20000, duracao="PT15M"), cfg, AGORA))
+        self.assertTrue(radar.video_viralizando(video("b", "UCx", 5, 20000, duracao="PT1H5M"), cfg, AGORA))
+        self.assertFalse(radar.video_viralizando(video("c", "UCx", 5, 20000, duracao="PT14M30S"), cfg, AGORA))
+
+    def test_nicho_vem_da_busca_e_filtros_de_formato(self):
+        cfg = dict(CFG, buscas=[], categorias={}, buscas_rotativas=[], buscas_por_dia=1,
+                   nichos={"Bíblia e religião": ["book of enoch"]})
+        novos, _, _ = radar.descobrir(radar.Cliente(self.cenario()), cfg, AGORA, conhecidos=set())
+        self.assertEqual(novos[0]["nicho"], "Bíblia e religião")
+        self.assertNotIn("_nicho", json.dumps(novos))
+        # Categoria de jogos excluída: o vídeo gatilho (categoria 20) não conta.
+        novos, _, _ = radar.descobrir(radar.Cliente(self.cenario()), dict(cfg, categorias_excluidas=["20"]),
+                                      AGORA, conhecidos=set())
+        self.assertEqual(novos, [])
+        # Canal em que a maioria dos títulos tem cara de vlog fica de fora.
+        novos, _, _ = radar.descobrir(radar.Cliente(self.cenario()),
+                                      dict(cfg, palavras_excluidas=["v1", "v3", "v5", "v8", "v12", "v20"],
+                                           proporcao_maxima_excluidos=0.2), AGORA, conhecidos=set())
+        self.assertEqual(novos, [])
+
+    def test_short_viralizando_nao_conta(self):
+        api = self.cenario()
+        api.videos["v1"] = video("v1", "UCnovo", 10, 900000, duracao="PT45S")
+        novos, _, _ = radar.descobrir(radar.Cliente(api), CFG, AGORA, conhecidos=set())
+        self.assertEqual(novos, [])
+
+    def test_canal_que_posta_principalmente_shorts_fica_de_fora(self):
+        novos, _, _ = radar.descobrir(radar.Cliente(self.cenario(duracao="PT50S")), CFG, AGORA, conhecidos=set())
+        self.assertEqual(novos, [])
+        novos, _, _ = radar.descobrir(radar.Cliente(self.cenario()), CFG, AGORA, conhecidos=set())
+        self.assertEqual(novos[0]["pct_longos"], 1.0)
+        self.assertEqual(novos[0]["duracao_media_s"], 24 * 60)
+
+    def test_remove_canais_antigos_de_shorts(self):
+        def entrada(cid, segundos):
+            lista = [{"id": f"{cid}{i}", "titulo": "t", "publicado_em": dias_atras(20 - i), "duracao_s": segundos}
+                     for i in range(5)]
+            e = radar.nova_entrada(canal(cid, 30, 100), lista, {"id": "x"}, CFG, AGORA)
+            e.pop("pct_longos"), e.pop("duracao_media_s")  # como os guardados antes da regra
+            return e
+        repo = {"UClongo": entrada("UClongo", 1500), "UCshorts": entrada("UCshorts", 40)}
+        self.assertEqual(radar.remover_fora_do_formato(repo, CFG), 1)
+        self.assertEqual(list(repo), ["UClongo"])
+
+    def test_remove_canais_achados_pelos_criterios_antigos(self):
+        lista = [{"id": "a", "titulo": "t", "publicado_em": dias_atras(9), "duracao_s": 1500}]
+        novo = radar.nova_entrada(canal("UCnovo", 30, 100), lista, {"id": "a"}, CFG, AGORA)
+        velho = dict(novo, id="UCvelho")
+        del velho["criterios"]
+        repo = {"UCnovo": novo, "UCvelho": velho}
+        self.assertEqual(radar.remover_fora_do_formato(repo, dict(CFG, versao_minima_criterios=2)), 1)
+        self.assertEqual(list(repo), ["UCnovo"])
 
 
 class Atualizacao(unittest.TestCase):
