@@ -7,6 +7,9 @@
 
   "janela_videos_dias": 7,
   "min_visualizacoes": 10000,
+  "duracao_busca": ["medium", "long"],
+  "duracao_minima_minutos": 15,
+  "proporcao_minima_longos": 0.8,
   "primeiro_video_max_dias": 60,
   "max_videos_do_canal": 30,
   "raro_media_minima": 50000,
@@ -42,7 +45,7 @@
     "elderly", "retirement", "senior tips", "faith", "church", "meditation", "spirituality"
   ],
   "rotativas_por_dia": 15,
-  "paginas_por_busca": 2,
+  "paginas_por_busca": 1,
   "incluir_em_alta": true,
 
   "orcamento_diario": 9500,
